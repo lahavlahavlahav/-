@@ -1,0 +1,1354 @@
+import React, { useState, useRef } from 'react';
+import { Upload, Download, Book, Scissors, Layers, Info, Settings } from 'lucide-react';
+
+const BookFoldingGenerator = () => {
+  const [image, setImage] = useState(null);
+  const [imagePreview, setImagePreview] = useState(null);
+  const [settings, setSettings] = useState({
+    firstPage: 1,
+    lastPage: 400,
+    pageHeight: 210,
+    foldMode: 'inverted',
+    threshold: 128,
+    invertColors: false,
+    autoContrast: true,
+    smoothing: 1,
+    pageWidth: 148 // A5 width in mm
+  });
+  const [pattern, setPattern] = useState(null);
+  const [processing, setProcessing] = useState(false);
+  const [showInfo, setShowInfo] = useState(false);
+  const [show3DPreview, setShow3DPreview] = useState(false);
+  const [viewMode, setViewMode] = useState('preview'); // 'preview' or 'table'
+  const [currentPage, setCurrentPage] = useState(0);
+  const canvasRef = useRef(null);
+  const preview3DRef = useRef(null);
+  const fileInputRef = useRef(null);
+
+  const foldModes = [
+    { value: 'inverted', label: 'Inverted (Innie)', description: 'Filled spaces folded in' },
+    { value: 'embossed', label: 'Embossed (Outie)', description: 'Empty spaces folded in' },
+    { value: 'combined', label: 'Combined (Combi)', description: 'Outer edges + inner cuts' },
+    { value: 'shadow', label: 'Shadow Fold', description: 'Every other page untouched' },
+    { value: 'mmf', label: 'MMF - No Cutting', description: '2 marks per page, no cutting' },
+    { value: 'mmf-multi', label: 'Multiline MMF', description: 'Multiple lines, 2 marks per line' },
+    { value: 'multilayer', label: 'Multilayer Cut & Fold', description: '3D layered effect' }
+  ];
+
+  const handleImageUpload = (e) => {
+    const file = e.target.files[0];
+    if (file) {
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        const img = new Image();
+        img.onload = () => {
+          setImage(img);
+          setImagePreview(event.target.result);
+          setPattern(null);
+        };
+        img.src = event.target.result;
+      };
+      reader.readAsDataURL(file);
+    }
+  };
+
+  const processImage = () => {
+    if (!image) return;
+
+    setProcessing(true);
+    setTimeout(() => {
+      const canvas = canvasRef.current;
+      const ctx = canvas.getContext('2d');
+      
+      const totalPages = settings.lastPage - settings.firstPage + 1;
+      const aspectRatio = image.width / image.height;
+      const targetWidth = Math.min(600, totalPages);
+      const targetHeight = Math.floor(targetWidth / aspectRatio);
+      
+      canvas.width = targetWidth;
+      canvas.height = targetHeight;
+      
+      // Draw and get image data
+      ctx.drawImage(image, 0, 0, targetWidth, targetHeight);
+      let imageData = ctx.getImageData(0, 0, targetWidth, targetHeight);
+      
+      // Apply image enhancements
+      imageData = enhanceImage(imageData, targetWidth, targetHeight);
+      
+      ctx.putImageData(imageData, 0, 0);
+      
+      // Generate pattern data
+      const patternData = generatePattern(imageData, targetWidth, targetHeight);
+      setPattern(patternData);
+      generate3DPreview(patternData, targetWidth, targetHeight);
+      setProcessing(false);
+    }, 100);
+  };
+
+  const enhanceImage = (imageData, width, height) => {
+    const data = imageData.data;
+    
+    // Step 1: Convert to grayscale
+    for (let i = 0; i < data.length; i += 4) {
+      const gray = (data[i] + data[i + 1] + data[i + 2]) / 3;
+      data[i] = data[i + 1] = data[i + 2] = gray;
+    }
+    
+    // Step 2: Auto-contrast enhancement
+    if (settings.autoContrast) {
+      let min = 255, max = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        min = Math.min(min, data[i]);
+        max = Math.max(max, data[i]);
+      }
+      
+      if (max > min) {
+        const range = max - min;
+        for (let i = 0; i < data.length; i += 4) {
+          const normalized = ((data[i] - min) / range) * 255;
+          data[i] = data[i + 1] = data[i + 2] = normalized;
+        }
+      }
+    }
+    
+    // Step 3: Apply smoothing (bilateral filter simulation)
+    if (settings.smoothing > 0) {
+      const smoothed = new Uint8ClampedArray(data.length);
+      const radius = settings.smoothing;
+      
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          let sum = 0, count = 0;
+          
+          for (let dy = -radius; dy <= radius; dy++) {
+            for (let dx = -radius; dx <= radius; dx++) {
+              const ny = y + dy;
+              const nx = x + dx;
+              
+              if (ny >= 0 && ny < height && nx >= 0 && nx < width) {
+                const idx = (ny * width + nx) * 4;
+                sum += data[idx];
+                count++;
+              }
+            }
+          }
+          
+          const idx = (y * width + x) * 4;
+          const avg = sum / count;
+          smoothed[idx] = smoothed[idx + 1] = smoothed[idx + 2] = avg;
+          smoothed[idx + 3] = 255;
+        }
+      }
+      
+      for (let i = 0; i < data.length; i++) {
+        data[i] = smoothed[i];
+      }
+    }
+    
+    // Step 4: Apply threshold
+    for (let i = 0; i < data.length; i += 4) {
+      const binary = data[i] > settings.threshold ? 255 : 0;
+      const finalValue = settings.invertColors ? 255 - binary : binary;
+      data[i] = data[i + 1] = data[i + 2] = finalValue;
+    }
+    
+    return imageData;
+  };
+
+  const generatePattern = (imageData, width, height) => {
+    const data = imageData.data;
+    const totalPages = settings.lastPage - settings.firstPage + 1;
+    const instructions = [];
+    
+    const pageHeight = settings.pageHeight;
+    const mmPerPixel = pageHeight / height;
+    
+    // Process each column as a page
+    for (let page = 0; page < Math.min(totalPages, width); page++) {
+      const pageNum = settings.firstPage + page;
+      let marks = [];
+      
+      // Scan vertically through the column to find black regions
+      let inBlackRegion = false;
+      let regionStart = -1;
+      
+      for (let y = 0; y < height; y++) {
+        const pixelIndex = (y * width + page) * 4;
+        const isBlack = data[pixelIndex] < 128;
+        
+        if (isBlack && !inBlackRegion) {
+          inBlackRegion = true;
+          regionStart = y;
+        } else if (!isBlack && inBlackRegion) {
+          inBlackRegion = false;
+          const regionEnd = y - 1;
+          const startMm = regionStart * mmPerPixel;
+          const endMm = regionEnd * mmPerPixel;
+          marks.push({ start: startMm, end: endMm });
+        }
+      }
+      
+      // Handle case where black region extends to bottom
+      if (inBlackRegion) {
+        const startMm = regionStart * mmPerPixel;
+        const endMm = (height - 1) * mmPerPixel;
+        marks.push({ start: startMm, end: endMm });
+      }
+      
+      // Apply mode-specific processing
+      if (settings.foldMode === 'mmf') {
+        marks = processMMF(marks, height, mmPerPixel);
+      } else if (settings.foldMode === 'mmf-multi') {
+        marks = processMultilineMMF(marks, height, mmPerPixel);
+      }
+      
+      // Add instruction - null ranges means "Skip"
+      instructions.push({
+        page: pageNum,
+        ranges: marks.length > 0 ? marks : null,
+        mode: settings.foldMode
+      });
+    }
+    
+    return instructions;
+  };
+
+  const processMMF = (marks, height, mmPerPixel) => {
+    // MMF: Only 2 marks per page (top and bottom of the main design area)
+    if (marks.length === 0) return [];
+    
+    // Find the overall top and bottom of all black regions
+    const topMark = marks[0].start;
+    const bottomMark = marks[marks.length - 1].end;
+    
+    // Return only 2 marks: top and bottom
+    return [{ start: topMark, end: topMark }, { start: bottomMark, end: bottomMark }];
+  };
+
+  const processMultilineMMF = (marks, height, mmPerPixel) => {
+    // Multiline MMF: Detect horizontal lines/sections and create 2 marks per section
+    if (marks.length === 0) return [];
+    
+    // Group marks into lines based on vertical gaps
+    const lines = [];
+    let currentLine = [marks[0]];
+    const gapThreshold = height * mmPerPixel * 0.15; // 15% of page height is considered a line break
+    
+    for (let i = 1; i < marks.length; i++) {
+      const prevMark = marks[i - 1];
+      const currentMark = marks[i];
+      const gap = currentMark.start - prevMark.end;
+      
+      if (gap > gapThreshold) {
+        // New line detected
+        lines.push(currentLine);
+        currentLine = [currentMark];
+      } else {
+        currentLine.push(currentMark);
+      }
+    }
+    lines.push(currentLine);
+    
+    // For each line, create 2 marks (top and bottom)
+    const multilineMarks = [];
+    lines.forEach(line => {
+      const lineTop = line[0].start;
+      const lineBottom = line[line.length - 1].end;
+      multilineMarks.push({ start: lineTop, end: lineTop });
+      multilineMarks.push({ start: lineBottom, end: lineBottom });
+    });
+    
+    return multilineMarks;
+  };
+
+  const generate3DPreview = (patternData, width, height) => {
+    const canvas = preview3DRef.current;
+    if (!canvas) return;
+    
+    const ctx = canvas.getContext('2d');
+    const canvasWidth = 800;
+    const canvasHeight = 500;
+    
+    canvas.width = canvasWidth;
+    canvas.height = canvasHeight;
+    
+    // Clear canvas with dark background
+    ctx.fillStyle = '#1a1a1a';
+    ctx.fillRect(0, 0, canvasWidth, canvasHeight);
+    
+    // Calculate book dimensions
+    const bookWidth = canvasWidth * 0.5;
+    const bookHeight = canvasHeight * 0.65;
+    const centerX = canvasWidth / 2;
+    const centerY = canvasHeight / 2;
+    
+    // Draw book covers (opened book)
+    const coverWidth = bookWidth * 0.48;
+    const coverDepth = 30;
+    
+    // Left cover
+    ctx.fillStyle = '#2d1810';
+    ctx.fillRect(centerX - coverWidth - coverDepth, centerY - bookHeight/2 - 10, coverWidth, bookHeight + 20);
+    
+    // Right cover
+    ctx.fillRect(centerX + coverDepth, centerY - bookHeight/2 - 10, coverWidth, bookHeight + 20);
+    
+    // Book spine/center
+    ctx.fillStyle = '#1a0f08';
+    ctx.fillRect(centerX - coverDepth, centerY - bookHeight/2 - 10, coverDepth * 2, bookHeight + 20);
+    
+    // Process pattern data to create realistic fold visualization
+    const pageData = new Array(patternData.length).fill(null).map((_, i) => {
+      const instruction = patternData[i];
+      return instruction.ranges.map(range => ({
+        top: range.start / settings.pageHeight,
+        bottom: range.end / settings.pageHeight,
+        depth: 1
+      }));
+    });
+    
+    // Draw folded pages (left side - shows the fold pattern)
+    const leftStart = centerX - coverWidth - coverDepth + 20;
+    const pagesWidth = coverWidth - 40;
+    const pageSpacing = pagesWidth / patternData.length;
+    
+    for (let i = 0; i < patternData.length; i++) {
+      const x = leftStart + (i * pageSpacing);
+      const instruction = patternData[i];
+      
+      // Draw the page background
+      ctx.fillStyle = '#f5e6d3';
+      ctx.fillRect(x, centerY - bookHeight/2, 1, bookHeight);
+      
+      // Draw folds as darker triangular shapes
+      if (instruction.ranges) {
+        instruction.ranges.forEach(range => {
+          const topY = centerY - bookHeight/2 + (range.start / settings.pageHeight) * bookHeight;
+          const bottomY = centerY - bookHeight/2 + (range.end / settings.pageHeight) * bookHeight;
+          const foldDepth = 15 + (Math.random() * 5); // Vary depth slightly
+          
+          // Create triangular fold effect
+          ctx.fillStyle = settings.foldMode === 'inverted' ? '#c4a574' : '#e8d4b8';
+          ctx.beginPath();
+          ctx.moveTo(x, topY);
+          ctx.lineTo(x - foldDepth, (topY + bottomY) / 2);
+          ctx.lineTo(x, bottomY);
+          ctx.fill();
+          
+          // Add shadow for depth
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.3)';
+          ctx.beginPath();
+          ctx.moveTo(x, topY);
+          ctx.lineTo(x - foldDepth * 0.3, (topY + bottomY) / 2);
+          ctx.lineTo(x, bottomY);
+          ctx.fill();
+        });
+      }
+    }
+    
+    // Draw folded pages (right side - mirror effect)
+    const rightStart = centerX + coverDepth + 20;
+    
+    for (let i = 0; i < patternData.length; i++) {
+      const x = rightStart + (i * pageSpacing);
+      const instruction = patternData[i];
+      
+      // Draw the page background
+      ctx.fillStyle = '#f5e6d3';
+      ctx.fillRect(x, centerY - bookHeight/2, 1, bookHeight);
+      
+      // Draw folds as lighter triangular shapes (right side)
+      if (instruction.ranges) {
+        instruction.ranges.forEach(range => {
+          const topY = centerY - bookHeight/2 + (range.start / settings.pageHeight) * bookHeight;
+          const bottomY = centerY - bookHeight/2 + (range.end / settings.pageHeight) * bookHeight;
+          const foldDepth = 12 + (Math.random() * 4);
+          
+          ctx.fillStyle = settings.foldMode === 'inverted' ? '#d4b584' : '#f0e0c8';
+          ctx.beginPath();
+          ctx.moveTo(x, topY);
+          ctx.lineTo(x + foldDepth, (topY + bottomY) / 2);
+          ctx.lineTo(x, bottomY);
+          ctx.fill();
+        });
+      }
+    }
+    
+    // Add overall shadow at bottom
+    const shadowGradient = ctx.createLinearGradient(0, centerY + bookHeight/2, 0, centerY + bookHeight/2 + 40);
+    shadowGradient.addColorStop(0, 'rgba(0, 0, 0, 0.4)');
+    shadowGradient.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = shadowGradient;
+    ctx.fillRect(centerX - bookWidth/2 - 50, centerY + bookHeight/2, bookWidth + 100, 40);
+    
+    // Add label
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 18px Arial';
+    ctx.textAlign = 'center';
+    ctx.fillText('3D Book Art Preview', canvasWidth / 2, 35);
+    ctx.font = '13px Arial';
+    ctx.fillStyle = '#aaaaaa';
+    ctx.fillText('Realistic view of your folded book', canvasWidth / 2, 58);
+  };
+
+  const downloadPattern = (format = 'pdf') => {
+    if (!pattern) return;
+    
+    if (format === 'txt') {
+      const patternText = generatePatternText();
+      const blob = new Blob([patternText], { type: 'text/plain' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'lilou-books-pattern.txt';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } else {
+      generatePDF();
+    }
+  };
+
+  const generatePDF = () => {
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    
+    // A4 size at 72 DPI
+    const pageWidth = 595;
+    const pageHeight = 842;
+    const margin = 40;
+    const lineHeight = 18;
+    
+    canvas.width = pageWidth;
+    canvas.height = pageHeight;
+    
+    const pages = [];
+    let currentPage = 0;
+    let y = margin;
+    
+    const addPage = () => {
+      pages.push(ctx.getImageData(0, 0, pageWidth, pageHeight));
+      ctx.fillStyle = 'white';
+      ctx.fillRect(0, 0, pageWidth, pageHeight);
+      y = margin;
+    };
+    
+    const drawText = (text, x, yPos, options = {}) => {
+      ctx.fillStyle = options.color || '#000000';
+      ctx.font = options.font || '12px Arial';
+      ctx.textAlign = options.align || 'left';
+      ctx.fillText(text, x, yPos);
+    };
+    
+    const checkPageBreak = (requiredSpace = lineHeight) => {
+      if (y + requiredSpace > pageHeight - margin) {
+        addPage();
+      }
+    };
+    
+    // Start first page
+    ctx.fillStyle = 'white';
+    ctx.fillRect(0, 0, pageWidth, pageHeight);
+    
+    // Header
+    ctx.fillStyle = '#ea580c';
+    ctx.fillRect(0, 0, pageWidth, 80);
+    drawText('LILOU BOOKS', margin, 35, { font: 'bold 24px Arial', color: 'white' });
+    drawText('Book Folding Pattern', margin, 60, { font: '16px Arial', color: 'white' });
+    
+    y = 100;
+    
+    // Pattern Details
+    drawText('PATTERN DETAILS', margin, y, { font: 'bold 16px Arial', color: '#ea580c' });
+    y += lineHeight + 5;
+    
+    drawText(`Fold Mode: ${foldModes.find(m => m.value === settings.foldMode)?.label}`, margin, y);
+    y += lineHeight;
+    drawText(`Page Range: ${settings.firstPage} - ${settings.lastPage}`, margin, y);
+    y += lineHeight;
+    drawText(`Page Height: ${(settings.pageHeight / 10).toFixed(1)} cm`, margin, y);
+    y += lineHeight;
+    drawText(`Total Instructions: ${pattern.length} pages`, margin, y);
+    y += lineHeight * 2;
+    
+    // Instructions
+    drawText('FOLDING INSTRUCTIONS', margin, y, { font: 'bold 16px Arial', color: '#ea580c' });
+    y += lineHeight + 5;
+    
+    pattern.forEach((instruction, index) => {
+      checkPageBreak(lineHeight * (instruction.ranges.length + 2));
+      
+      drawText(`Page ${instruction.page}:`, margin, y, { font: 'bold 14px Arial' });
+      y += lineHeight;
+      
+      instruction.ranges.forEach(range => {
+        const startCm = (range.start / 10).toFixed(1);
+        const endCm = (range.end / 10).toFixed(1);
+        
+        if (range.start === range.end) {
+          drawText(`  • Mark at ${startCm} cm`, margin + 10, y);
+        } else {
+          drawText(`  • Mark from ${startCm} cm to ${endCm} cm`, margin + 10, y);
+        }
+        y += lineHeight;
+      });
+      
+      y += lineHeight / 2;
+    });
+    
+    // Add current page
+    addPage();
+    
+    // Convert to PDF using jsPDF-like approach
+    const pdfPages = pages.map(imageData => {
+      const tempCanvas = document.createElement('canvas');
+      tempCanvas.width = pageWidth;
+      tempCanvas.height = pageHeight;
+      tempCanvas.getContext('2d').putImageData(imageData, 0, 0);
+      return tempCanvas.toDataURL('image/png');
+    });
+    
+    // Create simple PDF
+    createSimplePDF(pdfPages);
+  };
+  
+  const createSimplePDF = (pageImages) => {
+    // Create a beautiful, professional PDF
+    const printWindow = window.open('', '_blank');
+    const currentYear = new Date().getFullYear();
+    
+    // Calculate statistics
+    const totalFolds = pattern.reduce((sum, p) => sum + (p.ranges ? p.ranges.length : 0), 0);
+    
+    const html = `
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <title>Lilou Books Pattern</title>
+        <style>
+          @page { 
+            size: A4; 
+            margin: 20mm; 
+          }
+          
+          * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+          }
+          
+          body { 
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            line-height: 1.6;
+            color: #333;
+          }
+          
+          .header {
+            text-align: center;
+            padding: 30px 0;
+            border-bottom: 4px solid #ea580c;
+            margin-bottom: 30px;
+            background: linear-gradient(135deg, #fff5f0 0%, #ffe4d6 100%);
+            border-radius: 8px;
+            page-break-inside: avoid;
+          }
+          
+          .header h1 {
+            font-size: 42px;
+            color: #ea580c;
+            margin-bottom: 8px;
+            font-weight: 700;
+            letter-spacing: 2px;
+          }
+          
+          .header p {
+            font-size: 18px;
+            color: #666;
+            font-weight: 500;
+          }
+          
+          .info-box {
+            background: #f8fafc;
+            border: 2px solid #e2e8f0;
+            border-radius: 8px;
+            padding: 20px;
+            margin: 20px 0;
+            page-break-inside: avoid;
+          }
+          
+          .info-box h2 {
+            color: #ea580c;
+            font-size: 20px;
+            margin-bottom: 15px;
+            border-bottom: 2px solid #ea580c;
+            padding-bottom: 8px;
+          }
+          
+          .info-grid {
+            display: grid;
+            grid-template-columns: repeat(2, 1fr);
+            gap: 12px;
+            margin-top: 15px;
+          }
+          
+          .info-item {
+            background: white;
+            padding: 12px;
+            border-radius: 6px;
+            border-left: 4px solid #ea580c;
+          }
+          
+          .info-label {
+            font-size: 12px;
+            color: #666;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            margin-bottom: 4px;
+          }
+          
+          .info-value {
+            font-size: 18px;
+            font-weight: 700;
+            color: #1a1a1a;
+          }
+          
+          .instructions-section {
+            margin-top: 30px;
+          }
+          
+          .instructions-header {
+            background: #ea580c;
+            color: white;
+            padding: 15px 20px;
+            border-radius: 8px 8px 0 0;
+            font-size: 22px;
+            font-weight: 700;
+          }
+          
+          .page-instruction {
+            display: grid;
+            grid-template-columns: 100px 1fr;
+            gap: 15px;
+            padding: 12px 20px;
+            border-bottom: 1px solid #e2e8f0;
+            align-items: center;
+            page-break-inside: avoid;
+          }
+          
+          .page-instruction:nth-child(even) {
+            background: #f8fafc;
+          }
+          
+          .page-instruction:hover {
+            background: #fff5f0;
+          }
+          
+          .page-number {
+            font-size: 20px;
+            font-weight: 700;
+            color: #ea580c;
+            text-align: center;
+            background: white;
+            padding: 8px;
+            border-radius: 6px;
+            border: 2px solid #ea580c;
+          }
+          
+          .fold-details {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px;
+          }
+          
+          .fold-item {
+            background: white;
+            padding: 8px 16px;
+            border-radius: 6px;
+            border: 1px solid #cbd5e1;
+            font-size: 16px;
+            font-weight: 600;
+            color: #1a1a1a;
+          }
+          
+          .skip-marker {
+            color: #94a3b8;
+            font-style: italic;
+            font-size: 16px;
+          }
+          
+          .footer {
+            margin-top: 40px;
+            padding: 20px;
+            text-align: center;
+            border-top: 2px solid #e2e8f0;
+            color: #666;
+            font-size: 12px;
+            page-break-inside: avoid;
+          }
+          
+          .footer strong {
+            color: #ea580c;
+            font-size: 14px;
+          }
+          
+          .copyright {
+            margin-top: 10px;
+            font-size: 11px;
+            color: #94a3b8;
+          }
+          
+          @media print {
+            body { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+            .page-instruction { page-break-inside: avoid; }
+          }
+        </style>
+      </head>
+      <body>
+        <div class="header">
+          <h1>LILOU BOOKS</h1>
+          <p>Book Folding Pattern</p>
+        </div>
+        
+        <div class="info-box">
+          <h2>Pattern Information</h2>
+          <div class="info-grid">
+            <div class="info-item">
+              <div class="info-label">Fold Type</div>
+              <div class="info-value">${foldModes.find(m => m.value === settings.foldMode)?.label}</div>
+            </div>
+            <div class="info-item">
+              <div class="info-label">Total Pages</div>
+              <div class="info-value">${pattern.length}</div>
+            </div>
+            <div class="info-item">
+              <div class="info-label">Page Range</div>
+              <div class="info-value">${settings.firstPage} - ${settings.lastPage}</div>
+            </div>
+            <div class="info-item">
+              <div class="info-label">Book Height</div>
+              <div class="info-value">${(settings.pageHeight / 10).toFixed(1)} cm</div>
+            </div>
+            <div class="info-item">
+              <div class="info-label">Total Folds</div>
+              <div class="info-value">${totalFolds}</div>
+            </div>
+            <div class="info-item">
+              <div class="info-label">Created By</div>
+              <div class="info-value">Lahav Barak</div>
+            </div>
+          </div>
+        </div>
+        
+        <div class="instructions-section">
+          <div class="instructions-header">
+            Page-by-Page Instructions
+          </div>
+          ${pattern.map(instruction => {
+            if (!instruction.ranges || instruction.ranges.length === 0) {
+              return `
+                <div class="page-instruction">
+                  <div class="page-number">${instruction.page}</div>
+                  <div class="fold-details">
+                    <span class="skip-marker">Skip</span>
+                  </div>
+                </div>
+              `;
+            }
+            
+            return `
+              <div class="page-instruction">
+                <div class="page-number">${instruction.page}</div>
+                <div class="fold-details">
+                  ${instruction.ranges.map(range => {
+                    const startCm = (range.start / 10).toFixed(1);
+                    const endCm = (range.end / 10).toFixed(1);
+                    return `<div class="fold-item">${startCm === endCm ? startCm : startCm + ' - ' + endCm} cm</div>`;
+                  }).join('')}
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+        
+        <div class="footer">
+          <strong>This pattern may be printed for individual use only and should not be resold or distributed.</strong>
+          <div class="copyright">
+            © ${currentYear} Lilou Books. All rights reserved.<br>
+            Created by Lahav Barak | liloubooks.com
+          </div>
+        </div>
+      </body>
+      </html>
+    `;
+    
+    printWindow.document.write(html);
+    printWindow.document.close();
+    
+    setTimeout(() => {
+      printWindow.print();
+    }, 250);
+  };
+
+  const generatePatternText = () => {
+    const totalFolds = pattern.reduce((sum, p) => sum + (p.ranges ? p.ranges.length : 0), 0);
+    
+    let text = 'Book Fold Pattern\n';
+    text += '='.repeat(50) + '\n\n';
+    text += `This pattern may be printed for individual use only and should not be resold or distributed.\n\n`;
+    text += `Fold type: ${foldModes.find(m => m.value === settings.foldMode)?.label}\n`;
+    text += `Total pages: ${pattern.length}\n`;
+    text += `Book height: ${(settings.pageHeight / 10).toFixed(1)}cm\n`;
+    text += `Total cuts/folds: ${totalFolds}\n`;
+    text += `Created By: Lahav Barak\n`;
+    text += `Website: liloubooks.com\n\n`;
+    text += `© ${new Date().getFullYear()} Lilou Books. All rights reserved.\n\n`;
+    text += '='.repeat(50) + '\n\n';
+    text += 'Page\tFolds\n';
+    text += '-'.repeat(50) + '\n';
+    
+    pattern.forEach((instruction) => {
+      if (!instruction.ranges || instruction.ranges.length === 0) {
+        text += `${instruction.page}\tSkip\n`;
+      } else {
+        const folds = instruction.ranges.map(range => {
+          const startCm = (range.start / 10).toFixed(1);
+          const endCm = (range.end / 10).toFixed(1);
+          return startCm === endCm ? startCm : `${startCm} ${endCm}`;
+        }).join(' ');
+        text += `${instruction.page}\t${folds}\n`;
+      }
+    });
+    
+    text += '\n' + '='.repeat(50) + '\n';
+    text += `© ${new Date().getFullYear()} Lilou Books. All rights reserved.`;
+    return text;
+  };
+
+  return (
+    <div className="min-h-screen bg-gradient-to-br from-amber-50 via-orange-50 to-rose-50">
+      {/* Header */}
+      <header className="bg-white shadow-md sticky top-0 z-50">
+        <div className="max-w-7xl mx-auto px-4 py-4">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-3">
+              <Book className="w-8 h-8 text-orange-600" />
+              <div>
+                <h1 className="text-2xl font-bold text-gray-900">Lilou Books</h1>
+                <p className="text-sm text-gray-600">Book Folding Pattern Generator</p>
+              </div>
+            </div>
+            <button
+              onClick={() => setShowInfo(!showInfo)}
+              className="flex items-center gap-2 px-4 py-2 bg-orange-100 text-orange-700 rounded-lg hover:bg-orange-200 transition-colors"
+            >
+              <Info className="w-5 h-5" />
+              <span>How It Works</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Info Panel */}
+      {showInfo && (
+        <div className="bg-blue-50 border-b border-blue-200">
+          <div className="max-w-7xl mx-auto px-4 py-6">
+            <h3 className="text-lg font-bold text-blue-900 mb-3">About Book Folding</h3>
+            <div className="grid md:grid-cols-2 gap-4 text-sm text-blue-800">
+              <div>
+                <p className="font-semibold mb-2">Folding Techniques:</p>
+                <ul className="space-y-1 list-disc list-inside">
+                  <li><strong>Inverted:</strong> Filled spaces folded in</li>
+                  <li><strong>Embossed:</strong> Empty spaces folded in</li>
+                  <li><strong>Combined:</strong> Outer edges + inner cuts</li>
+                  <li><strong>Shadow:</strong> Every other page untouched</li>
+                  <li><strong>MMF:</strong> No cutting, just folding</li>
+                </ul>
+              </div>
+              <div>
+                <p className="font-semibold mb-2">Tips for Best Results:</p>
+                <ul className="space-y-1 list-disc list-inside">
+                  <li>Use high contrast images (black & white works best)</li>
+                  <li>Simple designs create clearer patterns</li>
+                  <li>Adjust threshold to control detail level</li>
+                  <li>Standard book page height is 210mm</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <div className="max-w-7xl mx-auto px-4 py-8">
+        <div className="grid lg:grid-cols-2 gap-8">
+          {/* Left Column - Upload & Settings */}
+          <div className="space-y-6">
+            {/* Upload Section */}
+            <div className="bg-white rounded-xl shadow-lg p-6">
+              <h2 className="text-xl font-bold text-gray-900 mb-4 flex items-center gap-2">
+                <Upload className="w-6 h-6 text-orange-600" />
+                Upload Image
+              </h2>
+              
+              <input
+                type="file"
+                ref={fileInputRef}
+                onChange={handleImageUpload}
+                accept="image/*"
+                className="hidden"
+              />
+              
+              <button
+                onClick={() => fileInputRef.current?.click()}
+                className="w-full py-8 border-2 border-dashed border-gray-300 rounded-lg hover:border-orange-500 hover:bg-orange-50 transition-all flex flex-col items-center gap-3"
+              >
+                <Upload className="w-12 h-12 text-gray-400" />
+                <span className="text-gray-600 font-medium">
+                  {image ? 'Change Image' : 'Click to Upload Image'}
+                </span>
+                <span className="text-sm text-gray-500">PNG, JPG, or SVG</span>
+              </button>
+              
+              {imagePreview && (
+                <div className="mt-4">
+                  <p className="text-sm text-gray-600 mb-2">Original Image:</p>
+                  <img src={imagePreview} alt="Preview" className="w-full rounded-lg border border-gray-200" />
+                </div>
+              )}
+            </div>
+
+            {/* Settings */}
+            <div className="bg-white rounded-xl shadow-lg p-6">
+              <h2 className="text-xl font-bold text-gray-900 mb-4 flex items-center gap-2">
+                <Settings className="w-6 h-6 text-orange-600" />
+                Pattern Settings
+              </h2>
+              
+              <div className="space-y-4">
+                <div className="grid grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700 mb-1">
+                      First Page
+                    </label>
+                    <input
+                      type="number"
+                      value={settings.firstPage}
+                      onChange={(e) => setSettings({...settings, firstPage: parseInt(e.target.value) || 1})}
+                      className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-orange-500 focus:border-transparent"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700 mb-1">
+                      Last Page
+                    </label>
+                    <input
+                      type="number"
+                      value={settings.lastPage}
+                      onChange={(e) => setSettings({...settings, lastPage: parseInt(e.target.value) || 400})}
+                      className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-orange-500 focus:border-transparent"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">
+                    Page Height (mm)
+                  </label>
+                  <input
+                    type="number"
+                    value={settings.pageHeight}
+                    onChange={(e) => setSettings({...settings, pageHeight: parseInt(e.target.value) || 210})}
+                    className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-orange-500 focus:border-transparent"
+                  />
+                  <p className="text-xs text-gray-500 mt-1">Standard: 210mm (A5 height)</p>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">
+                    Page Width (mm)
+                  </label>
+                  <input
+                    type="number"
+                    value={settings.pageWidth}
+                    onChange={(e) => setSettings({...settings, pageWidth: parseInt(e.target.value) || 148})}
+                    className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-orange-500 focus:border-transparent"
+                  />
+                  <p className="text-xs text-gray-500 mt-1">Standard: 148mm (A5 width)</p>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">
+                    Fold Mode
+                  </label>
+                  <select
+                    value={settings.foldMode}
+                    onChange={(e) => setSettings({...settings, foldMode: e.target.value})}
+                    className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-orange-500 focus:border-transparent"
+                  >
+                    {foldModes.map(mode => (
+                      <option key={mode.value} value={mode.value}>
+                        {mode.label}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-xs text-gray-500 mt-1">
+                    {foldModes.find(m => m.value === settings.foldMode)?.description}
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">
+                    Threshold: {settings.threshold}
+                  </label>
+                  <input
+                    type="range"
+                    min="0"
+                    max="255"
+                    value={settings.threshold}
+                    onChange={(e) => setSettings({...settings, threshold: parseInt(e.target.value)})}
+                    className="w-full"
+                  />
+                  <p className="text-xs text-gray-500 mt-1">Lower = more black areas</p>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">
+                    Smoothing: {settings.smoothing}
+                  </label>
+                  <input
+                    type="range"
+                    min="0"
+                    max="3"
+                    value={settings.smoothing}
+                    onChange={(e) => setSettings({...settings, smoothing: parseInt(e.target.value)})}
+                    className="w-full"
+                  />
+                  <p className="text-xs text-gray-500 mt-1">Reduces noise and jagged edges</p>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    id="autoContrast"
+                    checked={settings.autoContrast}
+                    onChange={(e) => setSettings({...settings, autoContrast: e.target.checked})}
+                    className="w-4 h-4 text-orange-600 rounded focus:ring-orange-500"
+                  />
+                  <label htmlFor="autoContrast" className="text-sm font-medium text-gray-700">
+                    Auto Contrast Enhancement
+                  </label>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    id="invert"
+                    checked={settings.invertColors}
+                    onChange={(e) => setSettings({...settings, invertColors: e.target.checked})}
+                    className="w-4 h-4 text-orange-600 rounded focus:ring-orange-500"
+                  />
+                  <label htmlFor="invert" className="text-sm font-medium text-gray-700">
+                    Invert Colors
+                  </label>
+                </div>
+              </div>
+
+              <button
+                onClick={processImage}
+                disabled={!image || processing}
+                className="w-full mt-6 px-6 py-3 bg-gradient-to-r from-orange-600 to-rose-600 text-white font-bold rounded-lg hover:from-orange-700 hover:to-rose-700 disabled:opacity-50 disabled:cursor-not-allowed transition-all flex items-center justify-center gap-2"
+              >
+                <Scissors className="w-5 h-5" />
+                {processing ? 'Processing...' : 'Generate Pattern'}
+              </button>
+            </div>
+          </div>
+
+          {/* Right Column - Preview & Results */}
+          <div className="space-y-6">
+            {/* Processed Preview */}
+            <div className="bg-white rounded-xl shadow-lg p-6">
+              <h2 className="text-xl font-bold text-gray-900 mb-4 flex items-center gap-2">
+                <Layers className="w-6 h-6 text-orange-600" />
+                Pattern Preview
+              </h2>
+              
+              <div className="bg-gray-50 rounded-lg p-4 min-h-[300px] flex items-center justify-center">
+                <canvas ref={canvasRef} className="max-w-full h-auto border border-gray-300 rounded" />
+                {!image && (
+                  <p className="text-gray-400 text-center">
+                    Upload an image to see the pattern preview
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {/* Pattern Results */}
+            {pattern && (
+              <>
+                {/* View Mode Switcher */}
+                <div className="bg-white rounded-xl shadow-lg p-4">
+                  <div className="flex gap-2">
+                    <button
+                      onClick={() => setViewMode('preview')}
+                      className={`flex-1 px-4 py-2 rounded-lg font-medium transition-colors ${
+                        viewMode === 'preview'
+                          ? 'bg-orange-600 text-white'
+                          : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
+                      }`}
+                    >
+                      Preview Mode
+                    </button>
+                    <button
+                      onClick={() => setViewMode('table')}
+                      className={`flex-1 px-4 py-2 rounded-lg font-medium transition-colors ${
+                        viewMode === 'table'
+                          ? 'bg-orange-600 text-white'
+                          : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
+                      }`}
+                    >
+                      Table View
+                    </button>
+                  </div>
+                </div>
+
+                {viewMode === 'preview' && (
+                  <>
+                    {/* 3D Preview */}
+                    <div className="bg-white rounded-xl shadow-lg p-6">
+                      <div className="flex items-center justify-between mb-4">
+                        <h2 className="text-xl font-bold text-gray-900 flex items-center gap-2">
+                          <Layers className="w-6 h-6 text-orange-600" />
+                          3D Book Art Preview
+                        </h2>
+                        <button
+                          onClick={() => setShow3DPreview(!show3DPreview)}
+                          className="px-3 py-1 text-sm bg-orange-100 text-orange-700 rounded-lg hover:bg-orange-200 transition-colors"
+                        >
+                          {show3DPreview ? 'Hide' : 'Show'}
+                        </button>
+                      </div>
+                      
+                      {show3DPreview && (
+                        <div className="bg-gradient-to-br from-gray-900 to-black rounded-lg p-6 flex items-center justify-center">
+                          <canvas ref={preview3DRef} className="max-w-full h-auto rounded" />
+                        </div>
+                      )}
+                      
+                      {!show3DPreview && (
+                        <div className="bg-gradient-to-br from-gray-100 to-gray-200 rounded-lg p-8 text-center">
+                          <Layers className="w-16 h-16 text-gray-400 mx-auto mb-3" />
+                          <p className="text-gray-600 font-medium mb-2">See Your Book Come to Life!</p>
+                          <p className="text-sm text-gray-500">Click "Show" to preview the realistic 3D book art</p>
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
+
+                {viewMode === 'table' && (
+                  <>
+                    {/* Table View */}
+                    <div className="bg-white rounded-xl shadow-lg p-6">
+                      <div className="flex items-center justify-between mb-4">
+                        <h2 className="text-xl font-bold text-gray-900">Page-by-Page Instructions</h2>
+                        <div className="flex items-center gap-2">
+                          <button
+                            onClick={() => setCurrentPage(Math.max(0, currentPage - 1))}
+                            disabled={currentPage === 0}
+                            className="px-3 py-1 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed"
+                          >
+                            ← Prev
+                          </button>
+                          <span className="px-4 py-1 bg-gray-100 rounded-lg font-mono text-sm">
+                            {currentPage + 1} / {pattern.length}
+                          </span>
+                          <button
+                            onClick={() => setCurrentPage(Math.min(pattern.length - 1, currentPage + 1))}
+                            disabled={currentPage === pattern.length - 1}
+                            className="px-3 py-1 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed"
+                          >
+                            Next →
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Current Page Display */}
+                      <div className="bg-gradient-to-br from-blue-50 to-indigo-50 rounded-lg p-6 mb-4">
+                        <h3 className="text-2xl font-bold text-gray-900 mb-4">
+                          Page {pattern[currentPage].page}
+                        </h3>
+                        {!pattern[currentPage].ranges || pattern[currentPage].ranges.length === 0 ? (
+                          <div className="bg-white rounded-lg p-6 shadow-sm text-center">
+                            <p className="text-2xl font-bold text-gray-400 italic">Skip</p>
+                            <p className="text-sm text-gray-500 mt-2">No folds on this page</p>
+                          </div>
+                        ) : (
+                          <div className="space-y-3">
+                            {pattern[currentPage].ranges.map((range, idx) => (
+                              <div key={idx} className="bg-white rounded-lg p-4 shadow-sm">
+                                <div className="flex items-center justify-between">
+                                  <span className="text-lg font-semibold text-gray-700">
+                                    Fold {idx + 1}
+                                  </span>
+                                  <span className="text-2xl font-bold text-orange-600">
+                                    {(range.start / 10).toFixed(1) === (range.end / 10).toFixed(1)
+                                      ? `${(range.start / 10).toFixed(1)} cm`
+                                      : `${(range.start / 10).toFixed(1)} - ${(range.end / 10).toFixed(1)} cm`}
+                                  </span>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Visual Page Ruler */}
+                      <div className="bg-gray-50 rounded-lg p-4">
+                        <p className="text-sm font-semibold text-gray-700 mb-3">Visual Guide:</p>
+                        <div className="relative bg-white border-2 border-gray-300 rounded" style={{ height: '400px' }}>
+                          {/* Ruler marks */}
+                          {Array.from({ length: Math.ceil(settings.pageHeight / 10) + 1 }, (_, i) => (
+                            <div
+                              key={i}
+                              className="absolute left-0 right-0 border-t border-gray-200"
+                              style={{ top: `${(i * 10 / settings.pageHeight) * 100}%` }}
+                            >
+                              <span className="absolute -left-12 -top-2 text-xs text-gray-500 font-mono">
+                                {i.toFixed(1)} cm
+                              </span>
+                            </div>
+                          ))}
+                          
+                          {/* Fold markers for current page */}
+                          {pattern[currentPage].ranges && pattern[currentPage].ranges.map((range, idx) => (
+                            <div
+                              key={idx}
+                              className="absolute left-0 right-0 bg-orange-500 opacity-30"
+                              style={{
+                                top: `${(range.start / settings.pageHeight) * 100}%`,
+                                height: `${Math.max(((range.end - range.start) / settings.pageHeight) * 100, 0.5)}%`,
+                                minHeight: '2px'
+                              }}
+                            >
+                              <div className="absolute right-2 top-1/2 -translate-y-1/2 text-xs font-bold text-orange-800">
+                                Fold {idx + 1}
+                              </div>
+                            </div>
+                          ))}
+                          
+                          {/* Skip indicator */}
+                          {(!pattern[currentPage].ranges || pattern[currentPage].ranges.length === 0) && (
+                            <div className="absolute inset-0 flex items-center justify-center">
+                              <p className="text-3xl font-bold text-gray-300 italic">Skip</p>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  </>
+                )}
+
+                <div className="bg-white rounded-xl shadow-lg p-6">
+                <div className="flex items-center justify-between mb-4">
+                  <h2 className="text-xl font-bold text-gray-900 flex items-center gap-2">
+                    <Book className="w-6 h-6 text-orange-600" />
+                    Pattern Ready
+                  </h2>
+                  <div className="flex gap-2">
+                    <button
+                      onClick={() => downloadPattern('pdf')}
+                      className="px-4 py-2 bg-red-600 text-white rounded-lg hover:bg-red-700 transition-colors flex items-center gap-2"
+                    >
+                      <Download className="w-5 h-5" />
+                      PDF
+                    </button>
+                    <button
+                      onClick={() => downloadPattern('txt')}
+                      className="px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 transition-colors flex items-center gap-2"
+                    >
+                      <Download className="w-5 h-5" />
+                      TXT
+                    </button>
+                  </div>
+                </div>
+                
+                <div className="bg-gradient-to-br from-orange-50 to-rose-50 rounded-lg p-4 space-y-2">
+                  <p className="text-sm font-semibold text-gray-700">Pattern Statistics:</p>
+                  <div className="grid grid-cols-2 gap-2 text-sm">
+                    <div className="bg-white rounded p-2">
+                      <p className="text-gray-600">Total Pages</p>
+                      <p className="text-lg font-bold text-orange-600">{pattern.length}</p>
+                    </div>
+                    <div className="bg-white rounded p-2">
+                      <p className="text-gray-600">Pages with Folds</p>
+                      <p className="text-lg font-bold text-orange-600">
+                        {pattern.filter(p => p.ranges && p.ranges.length > 0).length}
+                      </p>
+                    </div>
+                    <div className="bg-white rounded p-2">
+                      <p className="text-gray-600">Page Height</p>
+                      <p className="text-lg font-bold text-orange-600">{(settings.pageHeight / 10).toFixed(1)} cm</p>
+                    </div>
+                    <div className="bg-white rounded p-2">
+                      <p className="text-gray-600">Total Folds</p>
+                      <p className="text-lg font-bold text-orange-600">
+                        {pattern.reduce((sum, p) => sum + (p.ranges ? p.ranges.length : 0), 0)}
+                      </p>
+                    </div>
+                  </div>
+                  <p className="text-xs text-gray-600 mt-3">
+                    Your pattern is ready! Download as PDF for printing or TXT for digital use.
+                  </p>
+                </div>
+
+                {/* Sample Instructions */}
+                <div className="mt-4 max-h-64 overflow-y-auto bg-gray-50 rounded-lg p-4">
+                  <p className="text-xs font-semibold text-gray-700 mb-2">Quick Reference (First 15 pages):</p>
+                  <div className="space-y-2 text-xs font-mono text-gray-600">
+                    {pattern.slice(0, 15).map((instruction, idx) => (
+                      <div key={idx} className="border-b border-gray-200 pb-1 hover:bg-white transition-colors cursor-pointer" onClick={() => { setViewMode('table'); setCurrentPage(idx); }}>
+                        <span className="font-bold">Page {instruction.page}: </span>
+                        {!instruction.ranges || instruction.ranges.length === 0 ? (
+                          <span className="text-gray-400 italic">Skip</span>
+                        ) : (
+                          instruction.ranges.map((range, ridx) => {
+                            const startCm = (range.start / 10).toFixed(1);
+                            const endCm = (range.end / 10).toFixed(1);
+                            return (
+                              <span key={ridx}>
+                                {ridx > 0 && ', '}
+                                {startCm === endCm ? `${startCm}` : `${startCm}-${endCm}`} cm
+                              </span>
+                            );
+                          })
+                        )}
+                      </div>
+                    ))}
+                    {pattern.length > 15 && (
+                      <p className="text-gray-500 italic pt-2">...and {pattern.length - 15} more pages (click Table View to see all)</p>
+                    )}
+                  </div>
+                </div>
+              </div>
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* Footer */}
+        <footer className="mt-12 text-center text-gray-600 text-sm py-6 border-t border-gray-200">
+          <p className="font-semibold text-gray-900 mb-1">Created by Lahav Barak</p>
+          <p>Book Art Artist | Israel</p>
+          <p className="mt-2">
+            <a href="https://liloubooks.com" target="_blank" rel="noopener noreferrer" className="text-orange-600 hover:text-orange-700 font-medium">
+              liloubooks.com
+            </a>
+          </p>
+        </footer>
+      </div>
+    </div>
+  );
+};
+
+export default BookFoldingGenerator;
